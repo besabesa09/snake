@@ -1,7 +1,9 @@
-import 'package:flutter/material.dart';
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -24,6 +26,74 @@ class SnakeApp extends StatelessWidget {
 }
 
 // ──────────────────────────────────────────────
+// MODÈLE : UNE PARTIE
+// ──────────────────────────────────────────────
+class GameEntry {
+  final int score;
+  final DateTime date;
+
+  GameEntry({required this.score, required this.date});
+
+  Map<String, dynamic> toJson() => {
+        'score': score,
+        'date': date.toIso8601String(),
+      };
+
+  factory GameEntry.fromJson(Map<String, dynamic> j) => GameEntry(
+        score: j['score'] as int,
+        date: DateTime.parse(j['date'] as String),
+      );
+}
+
+// ──────────────────────────────────────────────
+// REPOSITORY : LECTURE / ÉCRITURE
+// ──────────────────────────────────────────────
+class ScoreRepository {
+  static const _keyBest = 'best_score';
+  static const _keyHistory = 'score_history';
+  static const _maxHistory = 10;
+
+  static Future<int> getBestScore() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getInt(_keyBest) ?? 0;
+  }
+
+  static Future<List<GameEntry>> getHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getStringList(_keyHistory) ?? [];
+    return raw
+        .map((s) => GameEntry.fromJson(jsonDecode(s) as Map<String, dynamic>))
+        .toList();
+  }
+
+  /// Sauvegarde une partie, met à jour le best score si besoin.
+  /// Retourne true si c'est un nouveau record.
+  static Future<bool> saveGame(int score) async {
+    final prefs = await SharedPreferences.getInstance();
+
+    // Meilleur score
+    final prev = prefs.getInt(_keyBest) ?? 0;
+    final isRecord = score > prev;
+    if (isRecord) await prefs.setInt(_keyBest, score);
+
+    // Historique (on insère en tête, on garde les 10 derniers)
+    final raw = prefs.getStringList(_keyHistory) ?? [];
+    final entry = GameEntry(score: score, date: DateTime.now());
+    raw.insert(0, jsonEncode(entry.toJson()));
+    if (raw.length > _maxHistory) raw.removeLast();
+    await prefs.setStringList(_keyHistory, raw);
+
+    return isRecord;
+  }
+
+  static Future<void> clearAll() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_keyBest);
+    await prefs.remove(_keyHistory);
+  }
+}
+
+// ──────────────────────────────────────────────
 // ENUM CONTRÔLE
 // ──────────────────────────────────────────────
 enum ControlMode { swipe, dpad }
@@ -40,11 +110,26 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   ControlMode _controlMode = ControlMode.swipe;
+  int _bestScore = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadBest();
+  }
+
+  Future<void> _loadBest() async {
+    final best = await ScoreRepository.getBestScore();
+    if (mounted) setState(() => _bestScore = best);
+  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      backgroundColor: const Color(0xFF0A0A0A),
       body: Container(
+        width: double.infinity,
+        height: double.infinity,
         decoration: const BoxDecoration(
           gradient: LinearGradient(
             colors: [Color(0xFF0A0A0A), Color(0xFF0D2B1A)],
@@ -53,80 +138,363 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
         child: SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(vertical: 24),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                minHeight: MediaQuery.of(context).size.height -
-                    MediaQuery.of(context).padding.top -
-                    MediaQuery.of(context).padding.bottom -
-                    48,
-              ),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const Text('🐍', style: TextStyle(fontSize: 64)),
-                  const SizedBox(height: 12),
-                  const Text(
-                    'SNAKE',
-                    style: TextStyle(
-                      fontSize: 48,
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: 12,
-                      color: Color(0xFF4AFF7A),
-                      shadows: [Shadow(color: Color(0xFF4AFF7A), blurRadius: 18)],
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'Mange. Grandis. Survie.',
-                    style: TextStyle(
-                      fontSize: 14,
-                      color: Color(0xFF6B8C77),
-                      letterSpacing: 2,
-                    ),
-                  ),
-                  const SizedBox(height: 36),
-
-                  // ── Sélecteur de contrôle ──
-                  const Text(
-                    'CONTRÔLE',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: Color(0xFF4B7A5C),
-                      letterSpacing: 3,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  _ControlSelector(
-                    selected: _controlMode,
-                    onChanged: (m) => setState(() => _controlMode = m),
-                  ),
-
-                  const SizedBox(height: 36),
-
-                  _HomeButton(
-                    label: 'JOUER',
-                    color: const Color(0xFF4AFF7A),
-                    onTap: () => Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => GameScreen(controlMode: _controlMode),
+          child: LayoutBuilder(builder: (context, constraints) {
+            return SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(vertical: 24),
+              child: ConstrainedBox(
+                constraints:
+                    BoxConstraints(minHeight: constraints.maxHeight - 48),
+                child: IntrinsicHeight(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Text('🐍', style: TextStyle(fontSize: 64)),
+                      const SizedBox(height: 12),
+                      const Text(
+                        'SNAKE',
+                        style: TextStyle(
+                          fontSize: 48,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 12,
+                          color: Color(0xFF4AFF7A),
+                          shadows: [
+                            Shadow(color: Color(0xFF4AFF7A), blurRadius: 18)
+                          ],
+                        ),
                       ),
-                    ),
+                      const SizedBox(height: 8),
+                      const Text(
+                        'Mange. Grandis. Survie.',
+                        style: TextStyle(
+                          fontSize: 14,
+                          color: Color(0xFF6B8C77),
+                          letterSpacing: 2,
+                        ),
+                      ),
+
+                      const SizedBox(height: 28),
+
+                      // ── Meilleur score ──
+                      _BestScoreBadge(score: _bestScore),
+
+                      const SizedBox(height: 28),
+
+                      // ── Sélecteur de contrôle ──
+                      const Text(
+                        'CONTRÔLE',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Color(0xFF4B7A5C),
+                          letterSpacing: 3,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      _ControlSelector(
+                        selected: _controlMode,
+                        onChanged: (m) => setState(() => _controlMode = m),
+                      ),
+
+                      const SizedBox(height: 32),
+
+                      _HomeButton(
+                        label: 'JOUER',
+                        color: const Color(0xFF4AFF7A),
+                        onTap: () async {
+                          await Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) =>
+                                  GameScreen(controlMode: _controlMode),
+                            ),
+                          );
+                          // Rafraîchit le best score au retour
+                          _loadBest();
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      _HomeButton(
+                        label: 'HISTORIQUE',
+                        color: const Color(0xFF4AB8FF),
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (_) => const HistoryScreen()),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      _HomeButton(
+                        label: 'QUITTER',
+                        color: const Color(0xFFFF4A6A),
+                        onTap: () => SystemNavigator.pop(),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 16),
-                  _HomeButton(
-                    label: 'QUITTER',
-                    color: const Color(0xFFFF4A6A),
-                    onTap: () => SystemNavigator.pop(),
-                  ),
-                ],
+                ),
               ),
-            ),
-          ),
+            );
+          }),
         ),
       ),
+    );
+  }
+}
+
+// ──────────────────────────────────────────────
+// BADGE MEILLEUR SCORE
+// ──────────────────────────────────────────────
+class _BestScoreBadge extends StatelessWidget {
+  final int score;
+  const _BestScoreBadge({required this.score});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+      decoration: BoxDecoration(
+        border: Border.all(color: const Color(0xFFFFD700).withValues(alpha: 0.5), width: 1.5),
+        borderRadius: BorderRadius.circular(10),
+        color: const Color(0xFFFFD700).withValues(alpha: 0.06),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text('🏆', style: TextStyle(fontSize: 18)),
+          const SizedBox(width: 10),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'MEILLEUR SCORE',
+                style: TextStyle(
+                  fontSize: 10,
+                  color: Color(0xFFB8960A),
+                  letterSpacing: 2,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              Text(
+                score == 0 ? '—' : '$score',
+                style: const TextStyle(
+                  fontSize: 28,
+                  fontWeight: FontWeight.w900,
+                  color: Color(0xFFFFD700),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ──────────────────────────────────────────────
+// HISTORY SCREEN
+// ──────────────────────────────────────────────
+class HistoryScreen extends StatefulWidget {
+  const HistoryScreen({super.key});
+
+  @override
+  State<HistoryScreen> createState() => _HistoryScreenState();
+}
+
+class _HistoryScreenState extends State<HistoryScreen> {
+  List<GameEntry> _history = [];
+  int _bestScore = 0;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final history = await ScoreRepository.getHistory();
+    final best = await ScoreRepository.getBestScore();
+    if (mounted) {
+      setState(() {
+        _history = history;
+        _bestScore = best;
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _clearAll() async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        backgroundColor: const Color(0xFF0D2B1A),
+        title: const Text('Tout effacer ?',
+            style: TextStyle(color: Colors.white)),
+        content: const Text(
+            'Le meilleur score et l\'historique seront supprimés.',
+            style: TextStyle(color: Colors.white60)),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('ANNULER',
+                  style: TextStyle(color: Color(0xFF4AFF7A)))),
+          TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('EFFACER',
+                  style: TextStyle(color: Color(0xFFFF4A6A)))),
+        ],
+      ),
+    );
+    if (confirm == true) {
+      await ScoreRepository.clearAll();
+      _load();
+    }
+  }
+
+  String _formatDate(DateTime d) {
+    final day = d.day.toString().padLeft(2, '0');
+    final month = d.month.toString().padLeft(2, '0');
+    final h = d.hour.toString().padLeft(2, '0');
+    final m = d.minute.toString().padLeft(2, '0');
+    return '$day/$month/${d.year}  $h:$m';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFF080E0A),
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF080E0A),
+        elevation: 0,
+        leading: GestureDetector(
+          onTap: () => Navigator.pop(context),
+          child: const Icon(Icons.arrow_back_ios,
+              color: Color(0xFF4AFF7A), size: 20),
+        ),
+        title: const Text(
+          'HISTORIQUE',
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 4,
+            color: Color(0xFF4AFF7A),
+          ),
+        ),
+        actions: [
+          if (!_loading && _history.isNotEmpty)
+            IconButton(
+              icon: const Icon(Icons.delete_outline,
+                  color: Color(0xFFFF4A6A), size: 22),
+              onPressed: _clearAll,
+              tooltip: 'Tout effacer',
+            ),
+        ],
+      ),
+      body: _loading
+          ? const Center(
+              child: CircularProgressIndicator(color: Color(0xFF4AFF7A)))
+          : _history.isEmpty
+              ? _buildEmpty()
+              : _buildList(),
+    );
+  }
+
+  Widget _buildEmpty() {
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: const [
+          Text('🎮', style: TextStyle(fontSize: 48)),
+          SizedBox(height: 16),
+          Text(
+            'Aucune partie jouée',
+            style: TextStyle(
+              color: Color(0xFF4B7A5C),
+              fontSize: 16,
+              letterSpacing: 1,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildList() {
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+      itemCount: _history.length + 1, // +1 pour le badge best score en haut
+      itemBuilder: (context, index) {
+        if (index == 0) {
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 20),
+            child: Center(child: _BestScoreBadge(score: _bestScore)),
+          );
+        }
+        final entry = _history[index - 1];
+        final rank = index; // 1-based
+        final isRecord = entry.score == _bestScore && _bestScore > 0;
+
+        return Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          decoration: BoxDecoration(
+            border: Border.all(
+              color: isRecord
+                  ? const Color(0xFFFFD700).withValues(alpha: 0.5)
+                  : const Color(0xFF2A5C3A),
+              width: isRecord ? 1.5 : 1,
+            ),
+            borderRadius: BorderRadius.circular(8),
+            color: isRecord
+                ? const Color(0xFFFFD700).withValues(alpha: 0.05)
+                : const Color(0xFF0D2B1A).withValues(alpha: 0.6),
+          ),
+          child: Row(
+            children: [
+              // Rang
+              SizedBox(
+                width: 28,
+                child: Text(
+                  '#$rank',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: isRecord
+                        ? const Color(0xFFFFD700)
+                        : const Color(0xFF4B7A5C),
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              // Trophée si record
+              if (isRecord)
+                const Padding(
+                  padding: EdgeInsets.only(right: 8),
+                  child: Text('🏆', style: TextStyle(fontSize: 14)),
+                ),
+              // Score
+              Expanded(
+                child: Text(
+                  '${entry.score} pt${entry.score > 1 ? 's' : ''}',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                    color: isRecord
+                        ? const Color(0xFFFFD700)
+                        : const Color(0xFF4AFF7A),
+                  ),
+                ),
+              ),
+              // Date
+              Text(
+                _formatDate(entry.date),
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: Color(0xFF4B7A5C),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
@@ -206,13 +574,11 @@ class _ControlOption extends StatelessWidget {
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(
-                icon,
-                size: 16,
-                color: isSelected
-                    ? const Color(0xFF4AFF7A)
-                    : const Color(0xFF4B7A5C),
-              ),
+              Icon(icon,
+                  size: 16,
+                  color: isSelected
+                      ? const Color(0xFF4AFF7A)
+                      : const Color(0xFF4B7A5C)),
               const SizedBox(width: 6),
               Text(
                 label,
@@ -241,11 +607,8 @@ class _HomeButton extends StatelessWidget {
   final Color color;
   final VoidCallback onTap;
 
-  const _HomeButton({
-    required this.label,
-    required this.color,
-    required this.onTap,
-  });
+  const _HomeButton(
+      {required this.label, required this.color, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
@@ -253,22 +616,19 @@ class _HomeButton extends StatelessWidget {
       onTap: onTap,
       child: Container(
         width: 220,
-        height: 54,
+        height: 52,
         decoration: BoxDecoration(
           border: Border.all(color: color, width: 2),
           borderRadius: BorderRadius.circular(6),
           color: color.withValues(alpha: 0.08),
         ),
         child: Center(
-          child: Text(
-            label,
-            style: TextStyle(
-              color: color,
-              fontSize: 18,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 4,
-            ),
-          ),
+          child: Text(label,
+              style: TextStyle(
+                  color: color,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 4)),
         ),
       ),
     );
@@ -315,6 +675,7 @@ class _GameScreenState extends State<GameScreen> {
   int score = 0;
   bool isGameOver = false;
   bool isPaused = false;
+  bool isNewRecord = false;
   Timer? timer;
   final Random rng = Random();
 
@@ -341,6 +702,7 @@ class _GameScreenState extends State<GameScreen> {
     nextDirection = Direction.right;
     score = 0;
     isGameOver = false;
+    isNewRecord = false;
     _spawnFood();
     _startTimer();
   }
@@ -403,9 +765,16 @@ class _GameScreenState extends State<GameScreen> {
     });
   }
 
-  void _die() {
+  Future<void> _die() async {
     timer?.cancel();
-    setState(() => isGameOver = true);
+    // Sauvegarde et détection de record avant d'afficher le Game Over
+    final record = await ScoreRepository.saveGame(score);
+    if (mounted) {
+      setState(() {
+        isGameOver = true;
+        isNewRecord = record;
+      });
+    }
   }
 
   void _spawnFood() {
@@ -487,14 +856,11 @@ class _GameScreenState extends State<GameScreen> {
                       fontSize: 10,
                       color: Color(0xFF4B7A5C),
                       letterSpacing: 2)),
-              Text(
-                '$score',
-                style: const TextStyle(
-                  fontSize: 28,
-                  fontWeight: FontWeight.w900,
-                  color: Color(0xFF4AFF7A),
-                ),
-              ),
+              Text('$score',
+                  style: const TextStyle(
+                      fontSize: 28,
+                      fontWeight: FontWeight.w900,
+                      color: Color(0xFF4AFF7A))),
             ],
           ),
           GestureDetector(
@@ -582,6 +948,21 @@ class _GameScreenState extends State<GameScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            // Badge nouveau record
+            if (isNewRecord) ...[
+              const Text('🏆', style: TextStyle(fontSize: 36)),
+              const SizedBox(height: 4),
+              const Text(
+                'NOUVEAU RECORD !',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFFFFD700),
+                  letterSpacing: 3,
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
             const Text('GAME OVER',
                 style: TextStyle(
                     fontSize: 32,
@@ -686,11 +1067,8 @@ class _OverlayButton extends StatelessWidget {
   final Color color;
   final VoidCallback onTap;
 
-  const _OverlayButton({
-    required this.label,
-    required this.color,
-    required this.onTap,
-  });
+  const _OverlayButton(
+      {required this.label, required this.color, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
